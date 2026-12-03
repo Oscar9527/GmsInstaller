@@ -2,6 +2,8 @@
 
 一个面向 Android 设备的谷歌三件套实时安装与更新工具，默认优先走国内可直连的下载源，不依赖科学上网环境即可获取和安装最新版本。
 
+可直接前往 [Releases 页面](https://github.com/Oscar9527/GmsInstaller/releases/latest) 下载签名好的 APK 安装使用。
+
 ## 界面预览
 
 以下截图均来自实机（Android 15，未开启科学上网，直连 Wi-Fi）：
