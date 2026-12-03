@@ -1,52 +1,143 @@
 # GMS Installer
 
-一个用于 Android 设备的谷歌三件套实时安装与更新工具，支持在国内网络环境下直接获取最新安装包。
+一个面向 Android 设备的谷歌三件套实时安装与更新工具，默认优先走国内可直连的下载源，不依赖科学上网环境即可获取和安装最新版本。
 
-支持组件：
-- Google 服务框架（`com.google.android.gsf`）
-- Google Play 服务（`com.google.android.gms`）
-- Google Play 商店（`com.android.vending`）
-- Google 账号管理程序（`com.google.android.gsf.login`，仅 Android 7.1 及以下需要）
+## 界面预览
 
-## 解决的问题
+以下截图均来自实机（Android 15，未开启科学上网，直连 Wi-Fi）：
 
-平时给国行安卓机补全或更新谷歌服务，通常要到处找对应 Android 版本、CPU 架构的 APK，很多站点国内还打不开，分包格式（XAPK / APKM）在部分国产系统上也容易被系统安装器拦截。
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/home.png" width="260" alt="主界面与多线程下载" /></td>
+    <td align="center"><img src="docs/screenshots/settings.png" width="260" alt="线路与设置面板" /></td>
+    <td align="center"><img src="docs/screenshots/logs.png" width="260" alt="内置诊断终端" /></td>
+  </tr>
+  <tr>
+    <td align="center"><b>主界面与 4 线程下载</b></td>
+    <td align="center"><b>线路切换与高级设置</b></td>
+    <td align="center"><b>实时诊断日志</b></td>
+  </tr>
+</table>
 
-这个工具做的事情比较直接：
+- **主界面**：一页展示设备信息、组件就绪状态以及全部核心组件；下载时展示实时速度、剩余时间、线程数和队列进度。
+- **线路与设置**：可切换 3 种下载线路、配置自定义 HTTP 代理、开关多线程分片与后台预下载、管理缓存，已 Root 设备可开启静默安装。
+- **诊断终端**：记录每次版本查询的耗时、命中的源、回退过程和安装结果，方便排查网络或系统拦截问题，支持一键复制。
 
-1. 自动识别本机 Android 版本、API 级别、主 ABI 和当前已装状态，过滤不兼容版本并防止降级。
-2. 优先走国内可直接连通的源，并尽量选单 APK 格式以减少分包安装失败：
-   - **GSF**：Android 11–16 优先从 MindTheGapps（GitLab）获取对应系统版本的官方签名原包，低版本或异常时回退 CDNPure 等源。
-   - **GMS**：优先从 CDNPure 获取单 APK，支持多线程断点续传。
-   - **Play 商店**：优先走小米应用商店 CDN 直链，异常时回退 CDNPure。
-   - 同时保留 APKMirror、APKPure、Aptoide 作为备用源，也可以在设置里切换线路或填写自定义 HTTP 代理。
-3. 支持最多 4 线程分片下载、断点续传、后台预下载下一个组件，下载完成后校验文件大小、ZIP 文件头与已知摘要。
-4. 常规模式调用系统/第三方安装器完成安装，并结合系统包变更广播和前后台状态判断安装结果；已 Root 设备可在设置中开启静默安装（`su` + `pm`）。
+## 支持组件与安装顺序
 
-## 使用说明
+一键安装严格按照依赖顺序执行，已达到最新版本的组件会自动跳过：
 
-- 最低支持 Android 6.0（API 23），已适配到 Android 15 / 16。
-- 首次使用需要授予“安装未知应用”权限。
-- 下载和安装过程不需要科学上网；安装完成后如果要登录 Google 账号或正常访问 Play 商店，仍需要能连接 Google 的网络环境。
-- 部分国产 ROM（小米、OPPO、vivo、华为等）对预置 GMS 开关或后台安装有额外限制，遇到问题可以点顶栏提示查看排查项，或者在右上角查看诊断日志。
+| 顺序 | 组件 | 包名 | 说明 |
+| --- | --- | --- | --- |
+| 1 | Google 服务框架（GSF） | `com.google.android.gsf` | 基础注册与系统通信框架，需匹配本机 Android 大版本 |
+| 2 | Google 账号管理程序（GAM） | `com.google.android.gsf.login` | 仅 Android 7.1（API 25）及以下需要，新系统默认隐藏，可在设置中手动显示 |
+| 3 | Google Play 服务（GMS） | `com.google.android.gms` | 核心 API、推送与账号认证服务 |
+| 4 | Google Play 商店 | `com.android.vending` | Google 官方应用商店 |
+
+## 多源直连与线路策略
+
+很多国行设备在没有科学上网时无法访问 APKMirror / APKPure 主站，因此本项目接入了多个上游源，按组件特征自动组合优先级：
+
+| 下载源 | 覆盖组件 | 国内直连 | 说明 |
+| --- | --- | --- | --- |
+| **MindTheGapps（GitLab）** | GSF（Android 11–16） | 可直连 | 直接拉取对应 Android 版本分支的 Google 官方签名原包，支持 HTTP 206 断点续传 |
+| **CDNPure** | GMS / GSF / Play 商店 / GAM | 可直连 | 实时解析 `d.cdnpure.com` 下载跳转，默认优先单 APK，支持多线程分片 |
+| **小米应用商店 CDN** | Play 商店 | 可直连 | 通用 HTTPS 接口（不限制手机品牌），国内宽带下载速度较快，附带 MD5 校验 |
+| **APKMirror** | 全部组件 | 视网络而定 | 备选与国际代理优先源，支持版本页二级链接解析和 `.apkm` 分包 |
+| **APKPure（Protobuf API）** | 全部组件 | 视网络而定 | 纯 Kotlin 解析 Protobuf 响应，支持 `.apk` 和 `.xapk` |
+| **Aptoide** | 全部组件 | 视网络而定 | 兜底 JSON 接口 |
+
+在设置面板中提供三种线路模式：
+
+- **智能直连（免科学上网，默认）**
+  - GSF：`MindTheGapps -> CDNPure -> APKMirror -> APKPure -> Aptoide`
+  - GMS / GAM：`CDNPure -> APKMirror -> APKPure -> Aptoide`
+  - Play 商店：`小米 CDN -> CDNPure -> APKMirror -> APKPure -> Aptoide`
+- **仅国内直连（免科学上网）**：只查询国内直连与兜底直连源，不尝试海外源。
+- **国际代理优先**：适合已开启代理或海外网络环境，优先查 APKMirror 与 APKPure，可看到更多历史变体。
+
+如果本机挂了本地代理（例如 `127.0.0.1:7890`），也可以在设置中填写自定义 HTTP 代理，保存后会立即重建客户端并刷新在线版本。
+
+## 版本筛选与下载安装机制
+
+### 自动版本匹配
+- 自动读取本机 Android 版本、API 级别、主 ABI（如 `arm64-v8a`）和当前已装包信息。
+- **GSF 版本对齐**：校验 `minSdk`、版本号与 Android 大版本映射，避免把 Android 14 的 GSF 装到 Android 15 导致降级失败或无法运行。
+- **GMS 变体过滤**：自动避开 Android TV、Wear、Go 等非手机变体，按 CPU 架构和屏幕密度偏好排序。
+- **单 APK 优先**：非 Root 模式下优先选择纯单 APK 格式，减少国产系统拦截分包会话的概率；如需指定其他版本，可点组件卡上的「切换版本」手动选择。
+- **防降级保护**：检测到系统分区预置了未启用的高版本组件时，自动过滤掉低于该系统版本的安装包。
+
+### 多线程下载与校验
+- 默认开启最多 **4 线程 HTTP Range 分片下载**，进度写入 `.part.meta` 实现断点续传；如果目标源不支持 Range 或返回 429/200，自动退回单线程流式下载。
+- 开启「后台预下载」后，在系统安装当前组件期间会在后台提前下载队列中的下一个组件。
+- 下载完成后检查文件大小、ZIP 文件头（`PK\x03\x04`）以及源提供的 SHA-1 / MD5 摘要，安装前校验基础 APK 包名与版本号。
+
+### 通用安装与 Root 模式
+- **常规模式（无需 Root）**：
+  - 单 APK 通过 `FileProvider + Intent.ACTION_VIEW` 调用系统或用户设置的第三方安装器。
+  - 针对部分第三方安装器或 OEM 跳板安装器会提前返回 `onActivityResult` 的问题，内部同时监听 `ACTION_PACKAGE_ADDED / REPLACED / CHANGED` 系统广播，并结合前后台生命周期与切回后的短暂轮询判断安装是否真正落盘。
+  - `.xapk` / `.apkm` 分包会自动按主 ABI 筛出单个兼容分包并通过 `PackageInstaller.Session` 提交，拆包过程做了路径穿越（Zip-Slip）防护。
+- **Root 静默安装（可选）**：
+  - 检测到 `su`（兼容 Magisk 与 KernelSU `/product/bin/su`）后，可在设置中开启「Root 静默安装（免弹窗）」。
+  - 通过 `pm install-create / install-write / install-commit` 直接静默安装单包与分包，并支持对系统分区残留未启用组件执行 `pm install-existing --user 0`。
+
+## 使用说明与常见问题
+
+1. **为什么装完之后登录 Google 账号还是连不上？**
+   本工具解决的是“免科学上网把最新谷歌三件套下下来并装好”。安装完成后，首次登录账号或正常加载 Play 商店内容，网络请求是直接发往 Google 服务器的，这一步仍需要可访问 Google 的网络环境。
+2. **首次安装提示需要权限怎么办？**
+   Android 8.0 及以上安装 APK 必须允许“安装未知应用”，按顶部黄色提示条进入系统页面勾选即可，返回后会自动刷新状态。
+3. **国产 ROM 有哪些常见限制？**
+   - 小米 / 红米 / OPPO / vivo：部分机型系统设置里自带「Google 基础服务」总开关，如果装完后服务仍无法启动，检查该开关及应用自启动权限。
+   - 华为 / 荣耀 / 鸿蒙：是否能正常登录取决于具体机型的系统底层支持情况。
+   - 三星：如果系统提示拦截，检查设置里的「自动拦截程序」。
+   - 遇到系统安装器拦截分包时，点「切换版本」改选纯 `APK` 格式通常即可解决。
+4. **如何清理下载过的安装包？**
+   进入右上角「设置」->「安装包缓存」->「一键清理」。
+
+## 项目结构
+
+```text
+app/src/main/java/com/gms/installer/
+├── MainActivity.kt                  # 入口 Activity、安装器启动与前后台状态同步
+├── data/
+│   ├── net/                         # OkHttp 连接池、代理配置与协程请求封装
+│   ├── proto/                       # 纯 Kotlin Protobuf 线协议解析器
+│   └── source/                      # MindTheGapps / CDNPure / 小米 CDN / APKMirror / APKPure / Aptoide / 版本筛选器
+├── download/                        # 4 线程分片下载器、断点续传与哈希校验
+├── installer/                       # 单包/分包安装引擎、XAPK/APKM 解包器、Root 安装引擎
+├── model/                           # 组件枚举、设备画像、任务状态与异常模型
+├── system/                          # 本机包状态与系统预置组件检测
+└── ui/
+    ├── MainScreen.kt                # 一页式主界面、顶栏与 ROM 提示弹窗
+    ├── MainViewModel.kt             # 状态管理、串行安装队列与后台预下载调度
+    ├── components/                  # Hero 概览看板、组件卡片、设置与日志弹窗
+    └── theme/                       # Material 3 浅色/深色主题与等宽数字样式
+```
 
 ## 本地构建
 
-环境要求：JDK 17、Android SDK（Compile SDK 35）。
+环境要求：
+- JDK 17
+- Android SDK（`compileSdk = 35`，`minSdk = 23`）
+
+在项目根目录执行：
 
 ```bash
-# 运行单元测试
+# 运行全部 JVM 单元测试（当前 75 项）
 ./gradlew --no-daemon testDebugUnitTest
 
 # 构建 Debug APK
 ./gradlew --no-daemon assembleDebug
 
-# 构建 Release APK（未签名）
+# 构建未签名 Release APK
 ./gradlew --no-daemon assembleRelease
 ```
 
-构建产物位于 `app/build/outputs/apk/`。
+Windows PowerShell 下将 `./gradlew` 替换为 `.\gradlew.bat` 即可。构建产物位于：
+- `app/build/outputs/apk/debug/app-debug.apk`
+- `app/build/outputs/apk/release/app-release-unsigned.apk`
 
 ## 声明
 
-本项目仅用于查询和下载第三方公开源及上游官方签名的 APK 安装包，不托管也不修改任何 Google 应用文件，与 Google LLC 无关联。
+本项目仅提供版本查询、直链解析、下载校验与调用系统安装器的客户端能力，不托管也不修改任何 Google 安装包文件；所有 APK 均来自对应公开源及上游官方签名包。本项目与 Google LLC 无关。
