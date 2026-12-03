@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="gms_downloads/" />
+    <exclude domain="external" path="gms_downloads/" />
+</full-backup-content>

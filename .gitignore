@@ -1,0 +1,11 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+.idea/
+*.iml
+local.properties
+captures/
+*.hprof
+.DS_Store
+ARCHITECTURE_SPEC*.md
