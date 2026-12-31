@@ -15,7 +15,7 @@
     <td align="center"><img src="docs/screenshots/logs.png" width="260" alt="内置诊断终端" /></td>
   </tr>
   <tr>
-    <td align="center"><b>主界面与 4 线程下载</b></td>
+    <td align="center"><b>主界面与分片下载</b></td>
     <td align="center"><b>线路切换与高级设置</b></td>
     <td align="center"><b>实时诊断日志</b></td>
   </tr>
@@ -70,7 +70,10 @@
 - **防降级保护**：检测到系统分区预置了未启用的高版本组件时，自动过滤掉低于该系统版本的安装包。
 
 ### 多线程下载与校验
-- 默认开启最多 **4 线程 HTTP Range 分片下载**，进度写入 `.part.meta` 实现断点续传；如果目标源不支持 Range 或返回 429/200，自动退回单线程流式下载。
+- 默认开启多线程下载。小于 4 MiB 的安装包走单路，支持 HTTP Range 的大文件按大小分配 **4 到 8 路并发**，空闲的下载线程继续领取剩余分片。32 MiB 及以上的 HTTP/2 下载可使用两个连接池，减少所有分片共用一条 TCP 连接时的等待。
+- 上游为同一版本提供主备地址、明确大小和有效摘要时，首次分片下载会同时尝试读取两端的前 64 KiB。优先使用率先返回有效数据的地址，保留已读取的内容，取消另一路。断点续传和需要额外请求头的下载跳过这一步。
+- 分片进度写入 `.part.meta`。服务器提供强 ETag 时，续传会检查文件标识并通过 `If-Range` 请求分片。服务器忽略探测请求的 Range 并返回完整文件时，直接保存该响应。分片被拒绝或收到 HTTP 429 时，自动切回单路下载。
+- 以上优化适用于三种线路模式，保留各自的源优先级和代理设置。实际速度受运营商线路、代理、上游限速和设备写入性能影响。若网络限制并发连接，可在设置中关闭「多线程下载」。
 - 开启「后台预下载」后，在系统安装当前组件期间会在后台提前下载队列中的下一个组件。
 - 下载完成后检查文件大小、ZIP 文件头（`PK\x03\x04`）以及源提供的 SHA-1 / MD5 摘要，安装前校验基础 APK 包名与版本号。
 
@@ -106,7 +109,7 @@ app/src/main/java/com/gms/installer/
 │   ├── net/                         # OkHttp 连接池、代理配置与协程请求封装
 │   ├── proto/                       # 纯 Kotlin Protobuf 线协议解析器
 │   └── source/                      # MindTheGapps / CDNPure / 小米 CDN / APKMirror / APKPure / Aptoide / 版本筛选器
-├── download/                        # 4 线程分片下载器、断点续传与哈希校验
+├── download/                        # 镜像测速、分片调度、断点续传与哈希校验
 ├── installer/                       # 单包/分包安装引擎、XAPK/APKM 解包器、Root 安装引擎
 ├── model/                           # 组件枚举、设备画像、任务状态与异常模型
 ├── system/                          # 本机包状态与系统预置组件检测
@@ -126,7 +129,7 @@ app/src/main/java/com/gms/installer/
 在项目根目录执行：
 
 ```bash
-# 运行全部 JVM 单元测试（当前 75 项）
+# 运行全部 JVM 单元测试
 ./gradlew --no-daemon testDebugUnitTest
 
 # 构建 Debug APK
