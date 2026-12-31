@@ -84,7 +84,7 @@ fun SettingsSheet(
             }
             item { SettingRow(Icons.Rounded.AccountCircle, "旧版账号管理程序 (GAM)", "Android 7.1 及以下通常需要") { Switch(state.showLegacyGam, onCheckedChange = { onToggleLegacy() }) } }
             item {
-                SettingRow(Icons.Rounded.CloudDownload, "多线程下载", "最多 4 线程并发分片下载，自动探测兼容") {
+                SettingRow(Icons.Rounded.CloudDownload, "多线程下载", "按文件大小自动分片，最多 8 路并发，不支持时自动切回单路") {
                     Switch(state.parallelDownloadEnabled, onCheckedChange = { onToggleParallelDownload() })
                 }
             }

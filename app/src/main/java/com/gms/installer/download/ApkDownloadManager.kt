@@ -3,22 +3,26 @@ package com.gms.installer.download
 import android.os.Build
 import com.gms.installer.data.net.HttpClientFactory
 import com.gms.installer.data.net.consumeResponse
+import com.gms.installer.model.InstallerException
 import com.gms.installer.model.RemotePackageVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
-import com.gms.installer.model.InstallerException
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -30,7 +34,7 @@ class ApkDownloadManager(
     private val downloadDir: File,
     client: OkHttpClient = HttpClientFactory.createDownloadClient(),
     private val minSegmentedBytes: Long = DEFAULT_MIN_SEGMENTED_BYTES,
-    private val defaultMaxThreads: Int = 4,
+    private val defaultMaxThreads: Int = SegmentPlan.MAX_WORKERS,
 ) {
     data class Progress(
         val bytesRead: Long,
@@ -42,6 +46,9 @@ class ApkDownloadManager(
 
     @Volatile var parallelEnabled: Boolean = true
     @Volatile private var client = client
+    // One extra connection for large HTTP/2 transfers. Multiplexing all ranges
+    // over one TCP connection can leave high-latency links underutilized.
+    private val secondPool = ConnectionPool()
     private val activeCalls = ConcurrentHashMap<String, MutableSet<Call>>()
     private val activeFiles = mutableSetOf<File>()
     private val taskLock = Any()
@@ -96,34 +103,51 @@ class ApkDownloadManager(
         }
         val part = File(target.path + ".part")
         val metadata = File(part.path + ".meta")
-        val urls = listOfNotNull(resolvedUrl, version.mirrorUrl?.takeIf(String::isNotBlank)).distinct()
+        val expectedSize = version.fileSizeBytes
+        val canSegment = parallelEnabled && defaultMaxThreads >= 2 &&
+            (expectedSize <= 0 || expectedSize >= minSegmentedBytes)
+        val requests = listOfNotNull(resolvedUrl, version.mirrorUrl)
+            .mapNotNull { it.toHttpUrlOrNull() }.distinct().map { url ->
+                Request.Builder().url(url).header("User-Agent", USER_AGENT)
+                    .apply { extraHeaders.forEach(::header) }
+                    .header("Accept-Encoding", "identity")
+                    .removeHeader("Range")
+                    .build()
+            }
+        // Only compare equivalent copies provided for this exact version. Do not
+        // race a resume, a header-bound URL or a package without a usable digest.
+        val winner = if (canSegment && requests.size > 1 && extraHeaders.isEmpty() &&
+            !part.exists() && expectedSize >= MIN_MIRROR_BYTES && version.hasDigest()
+        ) selectMirror(task, requests, expectedSize) else null
+
         var lastError: IOException? = null
-        for ((index, url) in urls.withIndex()) {
+        val ordered = requests.sortedByDescending { it == winner?.request }
+        for ((index, request) in ordered.withIndex()) {
             task.checkActive()
-            if (index > 0) discardSegments(part, metadata)
-            val request = Request.Builder().url(url).header("User-Agent", USER_AGENT)
-                .apply { extraHeaders.forEach(::header) }
-                .header("Accept-Encoding", "identity")
-                .removeHeader("Range")
-                .build()
+            if (index > 0) {
+                discardSegments(part, metadata)
+                deleteIfPresent(part)
+            }
             try {
-                val expectedSize = version.fileSizeBytes
-                val total = if (parallelEnabled && defaultMaxThreads >= 2 &&
-                    (expectedSize <= 0 || expectedSize >= minSegmentedBytes)
-                ) probe(task, request) else null
-                val threads = minOf(defaultMaxThreads.toLong(), MAX_THREADS.toLong(), total ?: 0).toInt()
-                val downloadedInParallel = if (total != null && total >= minSegmentedBytes && threads >= 2 &&
-                    (expectedSize <= 0 || expectedSize == total)
-                ) {
-                    try {
-                        downloadSegments(task, request, part, metadata, total, threads, onProgress)
+                val probe = when {
+                    winner?.request == request -> winner.ranges
+                    canSegment && (part.length() == 0L || metadata.exists()) ->
+                        probe(task, request, part, metadata, expectedSize, onProgress)
+                    else -> null
+                }
+                val completed = when {
+                    probe == Probe.Downloaded -> true
+                    probe is Probe.Ranges && probe.total >= minSegmentedBytes && probe.total >= 2 &&
+                        (expectedSize <= 0 || expectedSize == probe.total) -> try {
+                        downloadSegments(task, request, part, metadata, probe, onProgress)
                         true
                     } catch (_: RangeRejectedException) {
                         task.checkActive()
                         false
                     }
-                } else false
-                if (!downloadedInParallel) {
+                    else -> false
+                }
+                if (!completed) {
                     discardSegments(part, metadata)
                     retryNetwork(task) { downloadSingle(task, request, part, expectedSize, onProgress) }
                 }
@@ -154,13 +178,85 @@ class ApkDownloadManager(
         throw InstallerException("下载失败：$reason", lastError)
     }
 
-    private suspend fun probe(task: DownloadTask, request: Request): Long? = try {
+    private sealed interface Probe {
+        data object Downloaded : Probe
+        class Ranges(
+            val total: Long,
+            val etag: String?,
+            val protocol: Protocol,
+            val prefix: ByteArray? = null,
+        ) : Probe
+    }
+
+    private class Mirror(val request: Request, val ranges: Probe.Ranges)
+
+    private fun RemotePackageVersion.hasDigest(): Boolean =
+        (fileSha1?.length == 40 && fileSha1.matches(HEX_DIGEST)) ||
+            (fileMd5?.length == 32 && fileMd5.matches(HEX_DIGEST))
+
+    private suspend fun selectMirror(task: DownloadTask, requests: List<Request>, total: Long): Mirror? =
+        withTimeoutOrNull(MIRROR_TIMEOUT_MS) {
+            val results = Channel<Mirror?>(requests.size)
+            val jobs = requests.map { request ->
+                launch {
+                    var result: Mirror? = null
+                    try {
+                        result = sampleMirror(task, request, total)
+                    } finally {
+                        results.trySend(result)
+                    }
+                }
+            }
+            repeat(requests.size) {
+                val result = results.receive()
+                task.checkActive()
+                if (result != null) {
+                    jobs.forEach { it.cancel() }
+                    return@withTimeoutOrNull result
+                }
+            }
+            null
+        }
+
+    private suspend fun sampleMirror(task: DownloadTask, request: Request, total: Long): Mirror? = try {
+        val end = SAMPLE_BYTES - 1
+        task.request(request.withRange("0-$end")) { response ->
+            if (response.code != 206 || response.contentRange() != ContentRange(0, end, total)) {
+                return@request null
+            }
+            // Measure delivery of actual bytes, not just the time to response headers.
+            val prefix = response.body?.source()?.readByteArray(SAMPLE_BYTES) ?: return@request null
+            if (!prefix.copyOf(ZIP_MAGIC.size).contentEquals(ZIP_MAGIC)) return@request null
+            Mirror(request, Probe.Ranges(total, response.strongEtag(), response.protocol, prefix))
+        }
+    } catch (_: IOException) {
+        null
+    }
+
+    private suspend fun probe(
+        task: DownloadTask,
+        request: Request,
+        part: File,
+        metadata: File,
+        expectedSize: Long,
+        onProgress: (Progress) -> Unit,
+    ): Probe? = try {
         task.request(request.withRange("0-0")) { response ->
-            if (response.code == 206) response.contentRange()
-                ?.takeIf { it.start == 0L && it.end == 0L }?.total else null
+            when (response.code) {
+                200 -> {
+                    // A server ignoring Range has already started the full transfer.
+                    discardSegments(part, metadata)
+                    writeSingle(task, response, part, 0, expectedSize, onProgress)
+                    Probe.Downloaded
+                }
+                206 -> response.contentRange()?.takeIf { it.start == 0L && it.end == 0L }
+                    ?.let { Probe.Ranges(it.total, response.strongEtag(), response.protocol) }
+                else -> null
+            }
         }
     } catch (_: IOException) {
         task.checkActive()
+        coroutineContext.ensureActive()
         null
     }
 
@@ -169,70 +265,71 @@ class ApkDownloadManager(
         request: Request,
         part: File,
         metadata: File,
-        total: Long,
-        threads: Int,
+        probe: Probe.Ranges,
         onProgress: (Progress) -> Unit,
     ) = coroutineScope {
-        val checkpoint = SegmentCheckpoint(metadata, total, readSegments(part, metadata, total) ?: run {
-            val size = total / threads
-            val remainder = total % threads
-            List(threads) { index ->
-                val start = index * size + minOf(index.toLong(), remainder)
-                val length = size + if (index < remainder) 1 else 0
-                Segment(start, start + length - 1, 0)
-            }.also {
-                SegmentCheckpoint(metadata, total, it).save()
-                RandomAccessFile(part, "rw").use { output ->
-                    output.setLength(0)
-                    output.setLength(total)
-                }
-            }
-        })
-        val pending = checkpoint.segments.filter { it.done < it.length }
-        val progress = ProgressMeter(checkpoint.segments.sumOf { it.done }, total, pending.size, onProgress)
+        val plan = SegmentPlan(part, metadata, probe.total, probe.etag, defaultMaxThreads, probe.prefix)
+        val progress = ProgressMeter(plan.initialBytes, plan.total, plan.workerCount, onProgress)
         progress.report()
-        for (segment in pending) {
-            launch(Dispatchers.IO) {
-                retryNetwork(task) {
-                    val start = segment.start + segment.done
-                    task.request(request.withRange("$start-${segment.end}")) { response ->
-                        if (response.code != 206 || response.contentRange() != ContentRange(start, segment.end, total)) {
-                            throw RangeRejectedException()
-                        }
-            val body = response.body ?: throw InstallerException("服务器返回空内容")
-                        val length = body.contentLength()
-                        if (length >= 0 && length != segment.end - start + 1) throw RangeRejectedException()
-                        RandomAccessFile(part, "rw").use { output ->
-                            output.seek(start)
-                            var written = segment.done
-                            val finalCheckpoint: Result<Unit>
-                            try {
-                                val input = body.byteStream()
-                                val buffer = ByteArray(BUFFER_SIZE)
-                                while (written < segment.length) {
-                                    task.checkActive()
-                                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), segment.length - written).toInt())
-                    if (count < 0) throw InstallerException("分片响应提前结束")
-                                    output.write(buffer, 0, count)
-                                    written += count
-                                    progress.add(count)
-                                    if (written < segment.length && written - segment.done >= CHECKPOINT_BYTES) {
-                                        checkpoint.advance(segment, written)
-                                    }
-                                }
-                            } finally {
-                                finalCheckpoint = runCatching {
-                                    output.fd.sync()
-                                    checkpoint.advance(segment, written, sync = true)
-                                }
+        val validated = plan.etag?.let { request.newBuilder().header("If-Range", it).build() } ?: request
+        val splitPool = probe.protocol == Protocol.HTTP_2 && plan.total >= SECOND_POOL_BYTES
+        repeat(plan.workerCount) { index ->
+            launch {
+                val secondary = splitPool && index % 2 == 1
+                val buffer = ByteArray(BUFFER_SIZE)
+                RandomAccessFile(part, "rw").use { output ->
+                    while (true) {
+                        val segment = plan.next() ?: break
+                        retryNetwork(task) { attempt ->
+                            val start = segment.start + segment.done
+                            // A proxy or origin may allow only the original connection.
+                            val range = validated.withRange("$start-${segment.end}")
+                            task.request(range, secondary = secondary && attempt == 0) { response ->
+                                writeSegment(task, response, plan, segment, output, buffer, progress)
                             }
-                            finalCheckpoint.getOrThrow()
                         }
                     }
                 }
                 progress.finishThread()
             }
         }
+    }
+
+    private fun writeSegment(
+        task: DownloadTask,
+        response: Response,
+        plan: SegmentPlan,
+        segment: SegmentPlan.Segment,
+        output: RandomAccessFile,
+        buffer: ByteArray,
+        progress: ProgressMeter,
+    ) {
+        val start = segment.start + segment.done
+        val body = response.body ?: throw InstallerException("服务器返回空内容")
+        val length = body.contentLength()
+        val etag = response.header("ETag")
+        if (response.code != 206 || response.contentRange() != ContentRange(start, segment.end, plan.total) ||
+            (length >= 0 && length != segment.end - start + 1) ||
+            (plan.etag != null && etag != null && etag != plan.etag)
+        ) throw RangeRejectedException()
+
+        output.seek(start)
+        val finalCheckpoint: Result<Unit>
+        try {
+            copyBody(task, body.byteStream(), output, buffer, progress, segment.end + 1) {
+                val written = output.filePointer - segment.start
+                if (written < segment.length && written - segment.done >= CHECKPOINT_BYTES) {
+                    plan.advance(segment, written)
+                }
+            }
+        } finally {
+            // Preserve the network failure if saving the checkpoint also fails.
+            finalCheckpoint = runCatching {
+                output.fd.sync()
+                plan.advance(segment, output.filePointer - segment.start, sync = true)
+            }
+        }
+        finalCheckpoint.getOrThrow()
     }
 
     private suspend fun downloadSingle(
@@ -249,39 +346,7 @@ class ApkDownloadManager(
                     deleteIfPresent(part)
                     return@request true
                 }
-                if (!response.isSuccessful) throw HttpStatusException(response.code)
-                val range = response.contentRange()
-                val start = if (response.code == 206) offset else 0
-                val invalidRange = if (range == null) {
-                    response.code == 206 && (start == 0L || expectedSize <= 0 || response.header("Content-Range") != null)
-                } else range.start != start || range.end != range.total - 1
-                if (invalidRange) {
-                    deleteIfPresent(part)
-                        throw InstallerException("单线程断点响应范围无效")
-                }
-                val body = response.body ?: throw InstallerException("服务器返回空内容")
-                val total = when {
-                    expectedSize > 0 -> expectedSize
-                    range != null -> range.total
-                    body.contentLength() >= 0 -> start + body.contentLength()
-                    else -> 0
-                }
-                val progress = ProgressMeter(start, total, 1, onProgress)
-                progress.report()
-                RandomAccessFile(part, "rw").use { output ->
-                    if (start > 0) output.seek(start) else output.setLength(0)
-                    val input = body.byteStream()
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    while (true) {
-                        task.checkActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        output.write(buffer, 0, count)
-                        progress.add(count)
-                    }
-        if (total > 0 && output.length() != total) throw InstallerException("下载长度与预期不符")
-                }
-                progress.finishThread()
+                writeSingle(task, response, part, offset, expectedSize, onProgress)
                 false
             }
             if (!restart) return
@@ -289,11 +354,80 @@ class ApkDownloadManager(
         }
     }
 
-    private suspend fun retryNetwork(task: DownloadTask, action: suspend () -> Unit) {
+    private fun writeSingle(
+        task: DownloadTask,
+        response: Response,
+        part: File,
+        offset: Long,
+        expectedSize: Long,
+        onProgress: (Progress) -> Unit,
+    ) {
+        if (!response.isSuccessful) throw HttpStatusException(response.code)
+        val range = response.contentRange()
+        val start = if (response.code == 206) offset else 0
+        val invalidRange = if (range == null) {
+            response.code == 206 && (start == 0L || expectedSize <= 0 || response.header("Content-Range") != null)
+        } else range.start != start || range.end != range.total - 1 || (expectedSize > 0 && range.total != expectedSize)
+        if (invalidRange) {
+            deleteIfPresent(part)
+            throw InstallerException("单线程断点响应范围无效")
+        }
+        val body = response.body ?: throw InstallerException("服务器返回空内容")
+        val total = when {
+            expectedSize > 0 -> expectedSize
+            range != null -> range.total
+            body.contentLength() >= 0 -> start + body.contentLength()
+            else -> 0
+        }
+        val progress = ProgressMeter(start, total, 1, onProgress)
+        progress.report()
+        RandomAccessFile(part, "rw").use { output ->
+            if (start > 0) output.seek(start) else output.setLength(0)
+            copyBody(task, body.byteStream(), output, ByteArray(BUFFER_SIZE), progress)
+            if (total > 0 && output.length() != total) throw InstallerException("下载长度与预期不符")
+        }
+        progress.finishThread()
+    }
+
+    // OkHttp can return small reads. Batch disk writes, but flush the final partial
+    // buffer on disconnect/cancellation so the next request resumes at the right byte.
+    private inline fun copyBody(
+        task: DownloadTask,
+        input: InputStream,
+        output: RandomAccessFile,
+        buffer: ByteArray,
+        progress: ProgressMeter,
+        endExclusive: Long? = null,
+        afterWrite: () -> Unit = {},
+    ) {
+        var remaining = endExclusive?.minus(output.filePointer) ?: Long.MAX_VALUE
+        while (remaining > 0) {
+            val limit = minOf(remaining, buffer.size.toLong()).toInt()
+            var buffered = 0
+            try {
+                while (buffered < limit) {
+                    task.checkActive()
+                    val count = input.read(buffer, buffered, limit - buffered)
+                    if (count < 0) {
+                        if (endExclusive != null) throw InstallerException("分片响应提前结束")
+                        return
+                    }
+                    buffered += count
+                    remaining -= count
+                    progress.add(count)
+                }
+            } finally {
+                if (buffered > 0) output.write(buffer, 0, buffered)
+            }
+            afterWrite()
+        }
+    }
+
+    private suspend fun retryNetwork(task: DownloadTask, action: suspend (attempt: Int) -> Unit) {
         repeat(MAX_NETWORK_ATTEMPTS) { attempt ->
             task.checkActive()
             try {
-                action()
+                action(attempt)
                 return
             } catch (e: IOException) {
                 task.checkActive()
@@ -335,16 +469,17 @@ class ApkDownloadManager(
 
     private inner class DownloadTask(private val key: String, private val client: OkHttpClient) {
         val calls = mutableSetOf<Call>()
+        private val secondClient by lazy { client.newBuilder().connectionPool(secondPool).build() }
 
         fun checkActive() {
             if (activeCalls[key] !== calls) throw CancellationException("下载已取消")
         }
 
-        suspend fun <T> request(request: Request, consume: (Response) -> T): T {
+        suspend fun <T> request(request: Request, secondary: Boolean = false, consume: (Response) -> T): T {
             coroutineContext.ensureActive()
             val call = synchronized(taskLock) {
                 checkActive()
-                client.newCall(request).also { calls.add(it) }
+                (if (secondary) secondClient else client).newCall(request).also { calls.add(it) }
             }
             try {
                 val context = coroutineContext
@@ -359,54 +494,8 @@ class ApkDownloadManager(
         }
     }
 
-    private fun readSegments(part: File, metadata: File, total: Long): List<Segment>? {
-        if (!part.isFile || part.length() != total || !metadata.isFile || metadata.length() > 4096) return null
-        return runCatching {
-            val json = JSONObject(metadata.readText())
-            if (json.getLong("totalBytes") != total) return null
-            val saved = json.getJSONArray("segments")
-            if (saved.length() !in 2..MAX_THREADS) return null
-            var nextStart = 0L
-            List(saved.length()) { index ->
-                val entry = saved.getJSONArray(index)
-                val segment = Segment(entry.getLong(0), entry.getLong(1), entry.getLong(2))
-                if (segment.start != nextStart || segment.end !in segment.start until total ||
-                    segment.done !in 0..segment.length
-                ) return null
-                nextStart = segment.end + 1
-                segment
-            }.takeIf { nextStart == total }
-        }.getOrNull()
-    }
-
-    private data class Segment(val start: Long, val end: Long, var done: Long) {
-        val length: Long get() = end - start + 1
-    }
-
-    private class SegmentCheckpoint(private val file: File, private val total: Long, val segments: List<Segment>) {
-        @Synchronized fun advance(segment: Segment, written: Long, sync: Boolean = false) {
-            if (written <= segment.done) return
-            val previous = segment.done
-            segment.done = written
-            try {
-                save(sync)
-            } catch (e: IOException) {
-                segment.done = previous
-                throw e
-            }
-        }
-
-        fun save(sync: Boolean = true) {
-            val entries = JSONArray()
-            segments.forEach { entries.put(JSONArray().put(it.start).put(it.end).put(it.done)) }
-            val json = JSONObject().put("totalBytes", total).put("segments", entries)
-            val temporary = File(file.path + ".tmp")
-            temporary.outputStream().use {
-                it.write(json.toString().toByteArray(Charsets.UTF_8))
-                if (sync) it.fd.sync()
-            }
-            replaceFile(temporary, file)
-        }
+    private fun Response.strongEtag(): String? = header("ETag")?.takeIf {
+        it.length in 2..512 && it.first() == '"' && it.last() == '"' && it.all { char -> char in '!'..'~' }
     }
 
     internal class ProgressMeter(
@@ -501,8 +590,11 @@ class ApkDownloadManager(
 
     companion object {
         const val DEFAULT_MIN_SEGMENTED_BYTES = 4L * 1024 * 1024
-        private const val MAX_THREADS = 4
-        private const val BUFFER_SIZE = 64 * 1024
+        private const val MIN_MIRROR_BYTES = 1024L * 1024
+        private const val SAMPLE_BYTES = 64L * 1024
+        private const val MIRROR_TIMEOUT_MS = 4_000L
+        private const val SECOND_POOL_BYTES = 32L * 1024 * 1024
+        private const val BUFFER_SIZE = 128 * 1024
         private const val CHECKPOINT_BYTES = 4 * 1024 * 1024
         private const val MAX_NETWORK_ATTEMPTS = 3
         private const val SAMPLE_INTERVAL_NS = 250_000_000L
@@ -514,10 +606,10 @@ class ApkDownloadManager(
         private val HEX_DIGEST = Regex("[0-9a-fA-F]{32}|[0-9a-fA-F]{40}")
 
         private fun deleteIfPresent(file: File) {
-        if (file.exists() && !file.delete()) throw InstallerException("无法删除 ${file.name}")
+            if (file.exists() && !file.delete()) throw InstallerException("无法删除 ${file.name}")
         }
 
-        private fun replaceFile(from: File, to: File) {
+        internal fun replaceFile(from: File, to: File) {
             if (Build.VERSION.SDK_INT >= 26 || Build.VERSION.SDK_INT == 0) {
                 val source = from.toPath()
                 val destination = to.toPath()
